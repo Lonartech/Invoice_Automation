@@ -1,5 +1,4 @@
 
-
 from pydantic_settings import BaseSettings
 from typing import Optional
 
@@ -10,9 +9,7 @@ class Settings(BaseSettings):
     app_version: str = "0.1.0"
     log_level: str = "INFO"
 
-    # Background Processing - polls the inbox automatically instead of
-    # requiring process_emails.py to be run manually. Set
-    # ENABLE_BACKGROUND_PROCESSING=false in .env to disable.
+    # Background Processing 
     enable_background_processing: bool = True
     background_processing_interval_minutes: int = 5
 
@@ -20,6 +17,10 @@ class Settings(BaseSettings):
     process_only_new_emails: bool = True
     use_last_processed_timestamp: bool = True
     mark_emails_as_read: bool = True
+
+    # Parallel Processing - Process multiple emails concurrently
+    enable_parallel_email_processing: bool = False
+    max_parallel_emails: int = 3
 
     # Microsoft Graph API
     microsoft_client_id: Optional[str] = None

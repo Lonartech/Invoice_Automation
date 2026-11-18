@@ -5,6 +5,7 @@ from typing import Dict, Any, List, Optional
 from datetime import datetime, timedelta, timezone
 import mimetypes
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from app.services.graph_service import GraphService
 from app.services.gemini_extraction_service import GeminiExtractionService
 from app.services.postgres_storage_service import PostgresStorageService
@@ -78,6 +79,147 @@ class InvoiceProcessor:
             self.postgres_service.mark_document_processed(content_hash)
         else:
             self.document_dedup_tracker.mark_processed(content_hash)
+
+    def _process_single_email(self, message: Dict[str, Any], received_dt: Optional[datetime]) -> Dict[str, Any]:
+        """Process a single email - designed to be called in parallel.
+
+        Returns a dict with aggregated results for this email only.
+        """
+        message_id = message.get("id")
+        subject = message.get("subject", "No Subject")
+        email_start_time = time.perf_counter()
+        email_gemini_tokens = 0
+        email_db_time = 0.0
+        email_extraction_time = 0.0
+
+        # Initialize result dict for this email
+        email_result = {
+            "invoices_extracted": 0,
+            "invoices_stored": 0,
+            "attachments_processed": 0,
+            "documents_skipped_duplicate": 0,
+            "errors": [],
+            "gemini_tokens": 0,
+            "db_time": 0.0,
+            "extraction_time": 0.0
+        }
+
+        logger.info(f"Processing email: {subject} (ID: {message_id})")
+
+        # Track whether this email was fully successful
+        email_fully_successful = True
+        email_errors = []
+
+        # Set initial status to pending
+        self.postgres_service.set_email_status(message_id, 'pending')
+
+        try:
+            # Time attachment listing
+            attach_start = time.perf_counter()
+            attachments = self.graph_service.get_attachments(message_id)
+            attach_time = time.perf_counter() - attach_start
+            logger.info(f"[GRAPH] Attachment list time: {attach_time:.2f} sec")
+
+            # Process email body content first (may contain 0, 1, or many invoices)
+            body_result = self._process_email_body(message_id, subject)
+            if body_result["success"]:
+                email_result["invoices_extracted"] += body_result["invoices_found"]
+                email_result["invoices_stored"] += body_result["invoices_stored"]
+                if body_result.get("gemini_tokens"):
+                    email_gemini_tokens += body_result["gemini_tokens"]
+                if body_result.get("db_time"):
+                    email_db_time += body_result["db_time"]
+                if body_result.get("extraction_time"):
+                    email_extraction_time += body_result.get("extraction_time", 0)
+            elif body_result.get("duplicate"):
+                email_result["documents_skipped_duplicate"] += 1
+            else:
+                # Body processing failed - email not fully successful
+                email_fully_successful = False
+                email_errors.append({
+                    "type": "email_body",
+                    "error": body_result.get("error", "Unknown error")
+                })
+
+            if attachments:
+                logger.info(f"Found {len(attachments)} attachments in email: {subject}")
+
+                for attachment in attachments:
+                    attachment_result = self._process_attachment(message_id, attachment)
+
+                    email_result["attachments_processed"] += 1
+
+                    if attachment_result["success"]:
+                        email_result["invoices_extracted"] += attachment_result["invoices_found"]
+                        email_result["invoices_stored"] += attachment_result["invoices_stored"]
+                        if attachment_result.get("gemini_tokens"):
+                            email_gemini_tokens += attachment_result["gemini_tokens"]
+                        if attachment_result.get("db_time"):
+                            email_db_time += attachment_result["db_time"]
+                        if attachment_result.get("extraction_time"):
+                            email_extraction_time += attachment_result.get("extraction_time", 0)
+                    elif attachment_result.get("duplicate"):
+                        email_result["documents_skipped_duplicate"] += 1
+                    else:
+                        # Attachment processing failed - email not fully successful
+                        email_fully_successful = False
+                        email_errors.append({
+                            "type": "attachment",
+                            "attachment_id": attachment.get("id"),
+                            "filename": attachment.get("name"),
+                            "error": attachment_result.get("error", "Unknown error")
+                        })
+                        email_result["errors"].append({
+                            "email_id": message_id,
+                            "attachment_id": attachment.get("id"),
+                            "filename": attachment.get("name"),
+                            "error": attachment_result.get("error", "Unknown error")
+                        })
+            else:
+                logger.info(f"No attachments found for email: {subject}")
+
+            # PRODUCTION FIX: Only mark as read if ALL processing succeeded
+            # This prevents failed emails from being permanently skipped
+            if settings.mark_emails_as_read and email_fully_successful:
+                logger.info(f"Email processing fully successful - marking as read: {subject}")
+                self.graph_service.mark_as_read(message_id)
+                # Clear processing status after successful completion
+                self.postgres_service.clear_email_status(message_id)
+            elif settings.mark_emails_as_read and not email_fully_successful:
+                logger.warning(
+                    f"Email processing had errors - NOT marking as read (will retry): {subject}. "
+                    f"Errors: {email_errors}"
+                )
+                # Update status to failed for retry tracking
+                error_summary = "; ".join([f"{e['type']}: {e['error']}" for e in email_errors])
+                self.postgres_service.set_email_status(message_id, 'failed', error_summary)
+
+        except Exception as e:
+            error_msg = f"Failed to process email {message_id}: {str(e)}"
+            logger.error(error_msg)
+            email_fully_successful = False
+            email_result["errors"].append({
+                "email_id": message_id,
+                "error": error_msg
+            })
+            # Mark email as failed for retry tracking
+            self.postgres_service.set_email_status(message_id, 'failed', error_msg)
+
+        email_time = time.perf_counter() - email_start_time
+        logger.info(
+            f"[EMAIL] ID: {message_id} | Total time: {email_time:.2f} sec | "
+            f"Extraction time: {email_extraction_time:.2f} sec | "
+            f"Gemini tokens: {email_gemini_tokens if email_gemini_tokens else 'unavailable'} | "
+            f"DB time: {email_db_time:.2f} sec | "
+            f"Status: {'SUCCESS' if email_fully_successful else 'FAILED'}"
+        )
+
+        # Update result dict with collected metrics
+        email_result["gemini_tokens"] = email_gemini_tokens
+        email_result["db_time"] = email_db_time
+        email_result["extraction_time"] = email_extraction_time
+
+        return email_result
 
     @staticmethod
     def _gemini_invoices_to_raw(gemini_result: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -163,12 +305,6 @@ class InvoiceProcessor:
 
             results["emails_processed"] = len(messages)
 
-            if len(messages) == 0:
-                logger.info("No new emails to process")
-                run_total_time = time.perf_counter() - run_start_time
-                logger.info(f"[RUN TOTAL] Emails processed: 0 | Total time: {run_total_time:.2f} sec | Fetch time: {total_fetch_time:.2f} sec | Extraction time: 0.00 sec | Gemini tokens: 0 | DB time: 0.00 sec")
-                return results
-
             # Watermark for the NEXT run's `since` filter. Tracked as the
             # newest receivedDateTime actually fetched THIS run - not
             # datetime.now() - so that when `messages` hits the `limit` cap
@@ -179,39 +315,14 @@ class InvoiceProcessor:
             # instead of "now" silently stranding them forever. Relies on
             # GraphService.get_messages() ordering oldest-first, so a capped
             # batch is the oldest unprocessed emails, not the newest.
-            # latest_received_dt: Optional[datetime] = None
-
-            # for message in messages:
-            #     message_id = message.get("id")
-            #     subject = message.get("subject", "No Subject")
-
-            #     received_str = message.get("receivedDateTime")
-            #     if received_str:
-            #         try:
-            #             received_dt = datetime.fromisoformat(received_str.replace("Z", "+00:00"))
-            #             if latest_received_dt is None or received_dt > latest_received_dt:
-            #                 latest_received_dt = received_dt
-            #         except ValueError:
-            #             logger.warning(
-            #                 f"Could not parse receivedDateTime '{received_str}' "
-            #                 f"for message {message_id} - watermark for this "
-            #                 f"message will fall back to run-completion time"
-            #             )
-
-            #     logger.info(f"Processing email: {subject} (ID: {message_id})")
-
-            #     try:
-
             latest_received_dt: Optional[datetime] = None
             ids_at_latest: List[str] = []
 
+            # Filter out already-seen messages before parallel processing
+            messages_to_process = []
             for message in messages:
                 message_id = message.get("id")
                 subject = message.get("subject", "No Subject")
-                email_start_time = time.perf_counter()
-                email_gemini_tokens = 0
-                email_db_time = 0.0
-                email_extraction_time = 0.0
 
                 received_dt: Optional[datetime] = None
                 received_str = message.get("receivedDateTime")
@@ -240,74 +351,70 @@ class InvoiceProcessor:
                     )
                     continue
 
-                logger.info(f"Processing email: {subject} (ID: {message_id})")
+                messages_to_process.append((message, received_dt))
 
-                try:
-                    # Time attachment listing
-                    attach_start = time.perf_counter()
-                    attachments = self.graph_service.get_attachments(message_id)
-                    attach_time = time.perf_counter() - attach_start
-                    logger.info(f"[GRAPH] Attachment list time: {attach_time:.2f} sec")
+            if len(messages_to_process) == 0:
+                logger.info("No new emails to process")
+                run_total_time = time.perf_counter() - run_start_time
+                logger.info(f"[RUN TOTAL] Emails processed: 0 | Total time: {run_total_time:.2f} sec | Fetch time: {total_fetch_time:.2f} sec | Extraction time: 0.00 sec | Gemini tokens: 0 | DB time: 0.00 sec")
+                return results
 
-                    # Process email body content first (may contain 0, 1, or many invoices)
-                    body_result = self._process_email_body(message_id, subject)
-                    if body_result["success"]:
-                        results["invoices_extracted"] += body_result["invoices_found"]
-                        results["invoices_stored"] += body_result["invoices_stored"]
-                        if body_result.get("gemini_tokens"):
-                            email_gemini_tokens += body_result["gemini_tokens"]
-                        if body_result.get("db_time"):
-                            email_db_time += body_result["db_time"]
-                        if body_result.get("extraction_time"):
-                            email_extraction_time += body_result.get("extraction_time", 0)
-                    elif body_result.get("duplicate"):
-                        results["documents_skipped_duplicate"] += 1
+            results["emails_processed"] = len(messages_to_process)
 
-                    if attachments:
-                        logger.info(f"Found {len(attachments)} attachments in email: {subject}")
+            if settings.enable_parallel_email_processing:
+                logger.info(f"Processing {len(messages_to_process)} emails in parallel (max {settings.max_parallel_emails} workers)")
 
-                        for attachment in attachments:
-                            attachment_result = self._process_attachment(message_id, attachment)
+                # Process emails in parallel using ThreadPoolExecutor
+                max_workers = min(settings.max_parallel_emails, len(messages_to_process))
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    # Submit all email processing tasks
+                    future_to_message = {
+                        executor.submit(self._process_single_email, message, received_dt): message
+                        for message, received_dt in messages_to_process
+                    }
 
-                            results["attachments_processed"] += 1
+                    # Collect results as they complete
+                    for future in as_completed(future_to_message):
+                        message = future_to_message[future]
+                        try:
+                            email_result = future.result()
 
-                            if attachment_result["success"]:
-                                results["invoices_extracted"] += attachment_result["invoices_found"]
-                                results["invoices_stored"] += attachment_result["invoices_stored"]
-                                if attachment_result.get("gemini_tokens"):
-                                    email_gemini_tokens += attachment_result["gemini_tokens"]
-                                if attachment_result.get("db_time"):
-                                    email_db_time += attachment_result["db_time"]
-                                if attachment_result.get("extraction_time"):
-                                    email_extraction_time += attachment_result.get("extraction_time", 0)
-                            elif attachment_result.get("duplicate"):
-                                results["documents_skipped_duplicate"] += 1
-                            else:
-                                results["errors"].append({
-                                    "email_id": message_id,
-                                    "attachment_id": attachment.get("id"),
-                                    "filename": attachment.get("name"),
-                                    "error": attachment_result.get("error", "Unknown error")
-                                })
-                    else:
-                        logger.info(f"No attachments found for email: {subject}")
+                            # Aggregate results
+                            results["invoices_extracted"] += email_result["invoices_extracted"]
+                            results["invoices_stored"] += email_result["invoices_stored"]
+                            results["attachments_processed"] += email_result["attachments_processed"]
+                            results["documents_skipped_duplicate"] += email_result["documents_skipped_duplicate"]
+                            results["errors"].extend(email_result["errors"])
 
-                    if settings.mark_emails_as_read:
-                        self.graph_service.mark_as_read(message_id)
+                            total_gemini_tokens += email_result["gemini_tokens"]
+                            total_db_time += email_result["db_time"]
+                            total_extraction_time += email_result["extraction_time"]
 
-                except Exception as e:
-                    error_msg = f"Failed to process email {message_id}: {str(e)}"
-                    logger.error(error_msg)
-                    results["errors"].append({
-                        "email_id": message_id,
-                        "error": error_msg
-                    })
+                        except Exception as e:
+                            message_id = message.get("id")
+                            error_msg = f"Failed to process email {message_id}: {str(e)}"
+                            logger.error(error_msg)
+                            results["errors"].append({
+                                "email_id": message_id,
+                                "error": error_msg
+                            })
+            else:
+                # Sequential processing (original behavior)
+                logger.info(f"Processing {len(messages_to_process)} emails sequentially")
 
-                email_time = time.perf_counter() - email_start_time
-                logger.info(f"[EMAIL] ID: {message_id} | Total time: {email_time:.2f} sec | Extraction time: {email_extraction_time:.2f} sec | Gemini tokens: {email_gemini_tokens if email_gemini_tokens else 'unavailable'} | DB time: {email_db_time:.2f} sec")
-                total_gemini_tokens += email_gemini_tokens
-                total_db_time += email_db_time
-                total_extraction_time += email_extraction_time
+                for message, received_dt in messages_to_process:
+                    email_result = self._process_single_email(message, received_dt)
+
+                    # Aggregate results
+                    results["invoices_extracted"] += email_result["invoices_extracted"]
+                    results["invoices_stored"] += email_result["invoices_stored"]
+                    results["attachments_processed"] += email_result["attachments_processed"]
+                    results["documents_skipped_duplicate"] += email_result["documents_skipped_duplicate"]
+                    results["errors"].extend(email_result["errors"])
+
+                    total_gemini_tokens += email_result["gemini_tokens"]
+                    total_db_time += email_result["db_time"]
+                    total_extraction_time += email_result["extraction_time"]
 
             logger.info(f"Processing complete. Results: {results}")
 

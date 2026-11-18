@@ -37,6 +37,7 @@ import io
 import logging
 import re
 import time
+import hashlib
 from typing import Any, Dict, List, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -145,6 +146,9 @@ class GeminiExtractionService:
         self.model = "gemini-3.1-flash-lite"
         self.configured_max_output_tokens = 65536  # From GenerateContentConfig in _run_extraction
 
+        # Postgres storage service for checkpointing (lazy import to avoid circular dependency)
+        self._postgres_service = None
+
         # Log model limits at initialization
         logger.info(
             f"[GEMINI LIMITS] Model: {self.model} | "
@@ -152,6 +156,18 @@ class GeminiExtractionService:
             f"Max output: {self.MAX_OUTPUT_TOKENS} | "
             f"Configured output limit: {self.configured_max_output_tokens}"
         )
+
+    def _get_postgres_service(self):
+        """Lazy load postgres service to avoid circular import."""
+        if self._postgres_service is None:
+            from app.services.postgres_storage_service import PostgresStorageService
+            self._postgres_service = PostgresStorageService()
+        return self._postgres_service
+
+    @staticmethod
+    def _compute_document_id(content: bytes) -> str:
+        """Compute a stable document ID from content hash for checkpoint tracking."""
+        return hashlib.sha256(content).hexdigest()[:32]
 
     # -- Public API -----------------------------------------------------
 
@@ -207,6 +223,13 @@ class GeminiExtractionService:
         pages, extract each group with its own Gemini call, and merge the
         results.
 
+        PRODUCTION-GRADE ENHANCEMENTS:
+        - Uses PostgreSQL checkpoints to track chunk status
+        - Retries only failed chunks, not the entire document
+        - Saves successful chunks immediately for resumability
+        - Only marks complete when ALL chunks succeed
+        - Survives application restarts
+
         Why: a single call reading a very long PDF can finish normally
         (finish_reason STOP, no error) while having silently failed to
         read everything in the middle of the document - a known weak spot
@@ -223,12 +246,6 @@ class GeminiExtractionService:
         de-duplication below keeps the first occurrence by invoice_number.
         Raise the overlap, or lower pdf_chunk_size_pages, if a real vendor
         document turns out to need it.
-
-        If any chunk fails (including the MAX_TOKENS case in
-        _run_extraction), the WHOLE document is a failure - no partial
-        result is returned - so the person investigating sees exactly
-        which page range broke and why, rather than a silently incomplete
-        "success" or an ambiguous count mismatch.
         """
         size, overlap = settings.pdf_chunk_size_pages, 1
         ranges = []
@@ -240,10 +257,23 @@ class GeminiExtractionService:
                 break
             pos = end + 1 - overlap
 
+        # Compute document ID for checkpoint tracking
+        document_id = self._compute_document_id(content)
         logger.info(
             f"{source_label}: {page_count} pages, splitting into {len(ranges)} "
-            f"chunks of up to {size} pages (processing in parallel) instead of one call "
-            f"for the whole document"
+            f"chunks of up to {size} pages (document_id: {document_id})"
+        )
+
+        # Get postgres service for checkpointing
+        postgres = self._get_postgres_service()
+
+        # Check existing checkpoints to see which chunks need processing
+        chunks_status = postgres.get_document_chunks_status(document_id)
+        pending_or_failed_chunks = postgres.get_pending_or_failed_chunks(document_id)
+
+        logger.info(
+            f"Checkpoint status: {len(chunks_status)} existing checkpoints, "
+            f"{len(pending_or_failed_chunks)} chunks need (re)processing"
         )
 
         src = fitz.open(stream=content, filetype="pdf")
@@ -254,14 +284,56 @@ class GeminiExtractionService:
         total_output_tokens = 0
         total_cached_tokens = 0
 
-        # Prepare all chunks first
+        # Prepare chunks to process (only pending/failed ones)
         chunks_to_process = []
-        for i, (start, end) in enumerate(ranges, start=1):
+        for i, (start, end) in enumerate(ranges, start=0):  # 0-indexed for checkpoint keys
             chunk_label = f"{source_label} (pages {start + 1}-{end + 1} of {page_count})"
+
+            # Skip if already completed
+            if i in chunks_status and chunks_status[i] == 'complete':
+                logger.info(f"Chunk {i} already complete - skipping: {chunk_label}")
+                continue
+
+            # Mark as pending if not in status
+            if i not in chunks_status:
+                postgres.save_checkpoint(document_id, i, 'pending')
+
             chunk_doc = fitz.open()
             chunk_doc.insert_pdf(src, from_page=start, to_page=end)
             chunk_bytes = chunk_doc.tobytes()
             chunks_to_process.append((i, chunk_label, chunk_bytes, len(ranges)))
+
+        # If all chunks are already complete, load their data
+        if not chunks_to_process and len(chunks_status) == len(ranges):
+            logger.info(f"All {len(ranges)} chunks already completed - loading from checkpoints")
+            all_invoices = postgres.get_all_completed_chunks_data(document_id)
+
+            # De-duplicate invoices from overlap
+            seen_invoice_keys = set()
+            deduplicated_invoices = []
+            for inv in all_invoices:
+                key = self._norm_invoice_no(inv.get("invoice_number"))
+                if key and key in seen_invoice_keys:
+                    continue
+                if key:
+                    seen_invoice_keys.add(key)
+                deduplicated_invoices.append(inv)
+
+            logger.info(
+                f"{source_label}: loaded {len(deduplicated_invoices)} invoices from checkpoints "
+                f"(de-duplicated from {len(all_invoices)})"
+            )
+
+            result = {"invoices": deduplicated_invoices}
+            result["_gemini_metadata"] = {
+                "time_sec": 0.0,
+                "input_tokens": None,
+                "output_tokens": None,
+                "total_tokens": None,
+                "cached_tokens": None,
+                "from_checkpoint": True,
+            }
+            return result
 
         # Process chunks in parallel using ThreadPoolExecutor
         max_workers = min(3, len(chunks_to_process))  # Limit to 3 parallel Gemini calls
@@ -278,38 +350,78 @@ class GeminiExtractionService:
             )
             return i, chunk_label, result
 
+        # Track which chunks failed in this run
+        failed_chunks = []
+
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {executor.submit(process_chunk, chunk): chunk for chunk in chunks_to_process}
             for future in as_completed(futures):
                 i, chunk_label, result = future.result()
 
-                # Aggregate token metadata across chunks
-                metadata = result.get("_gemini_metadata", {})
-                total_gemini_time += metadata.get("time_sec", 0)
-                if metadata.get("input_tokens") is not None:
-                    total_input_tokens += metadata["input_tokens"]
-                if metadata.get("output_tokens") is not None:
-                    total_output_tokens += metadata["output_tokens"]
-                if metadata.get("cached_tokens") is not None:
-                    total_cached_tokens += metadata["cached_tokens"]
+                try:
+                    # Aggregate token metadata across chunks
+                    metadata = result.get("_gemini_metadata", {})
+                    total_gemini_time += metadata.get("time_sec", 0)
+                    if metadata.get("input_tokens") is not None:
+                        total_input_tokens += metadata["input_tokens"]
+                    if metadata.get("output_tokens") is not None:
+                        total_output_tokens += metadata["output_tokens"]
+                    if metadata.get("cached_tokens") is not None:
+                        total_cached_tokens += metadata["cached_tokens"]
 
-                chunk_invoice_count = len(result["invoices"])
-                for inv in result["invoices"]:
-                    key = self._norm_invoice_no(inv.get("invoice_number"))
-                    if key and key in seen_invoice_keys:
-                        continue  # duplicate from the 1-page overlap - keep the earlier copy
-                    if key:
-                        seen_invoice_keys.add(key)
-                    all_invoices.append(inv)
-                logger.info(
-                    f"Chunk {i}/{len(ranges)} ({chunk_label}): {chunk_invoice_count} invoice(s) "
-                    f"({len(all_invoices)} total so far after de-duplication)"
-                )
+                    chunk_invoice_count = len(result["invoices"])
+
+                    # Save successful chunk to checkpoint
+                    postgres.save_checkpoint(
+                        document_id=document_id,
+                        chunk_index=i,
+                        status='complete',
+                        invoice_count=chunk_invoice_count,
+                        invoice_data=result["invoices"],
+                    )
+
+                    for inv in result["invoices"]:
+                        key = self._norm_invoice_no(inv.get("invoice_number"))
+                        if key and key in seen_invoice_keys:
+                            continue  # duplicate from the 1-page overlap - keep the earlier copy
+                        if key:
+                            seen_invoice_keys.add(key)
+                        all_invoices.append(inv)
+
+                    logger.info(
+                        f"Chunk {i}/{len(ranges)} ({chunk_label}): {chunk_invoice_count} invoice(s) "
+                        f"({len(all_invoices)} total so far after de-duplication)"
+                    )
+
+                except Exception as e:
+                    # Mark chunk as failed
+                    failed_chunks.append(i)
+                    postgres.save_checkpoint(
+                        document_id=document_id,
+                        chunk_index=i,
+                        status='failed',
+                        error_message=str(e),
+                    )
+                    logger.error(f"Chunk {i} failed: {e}")
+
+        # Check if all chunks are now complete
+        final_status = postgres.get_document_chunks_status(document_id)
+        all_complete = all(status == 'complete' for status in final_status.values())
+
+        if not all_complete:
+            raise RuntimeError(
+                f"Document processing incomplete: {len([s for s in final_status.values() if s != 'complete'])} "
+                f"chunk(s) failed or pending. Document ID: {document_id}. "
+                f"Chunks will be retried in the next processing cycle."
+            )
 
         logger.info(
             f"{source_label}: all {len(ranges)} chunks extracted successfully, "
             f"{len(all_invoices)} invoice(s) total"
         )
+
+        # Clear checkpoints after successful processing
+        postgres.clear_document_checkpoints(document_id)
 
         # Log aggregated PDF timing and token usage
         logger.info(
@@ -366,6 +478,67 @@ class GeminiExtractionService:
 
     # -- Internal ---------------------------------------------------------
 
+    def _is_transient_error(self, error: Exception) -> bool:
+        """Determine if an error is transient (should retry) or permanent.
+
+        Transient errors: 503 (Service Unavailable), 429 (Rate Limit),
+        timeout errors, network errors.
+        Permanent errors: 400 (Bad Request), 401 (Unauthorized), 403 (Forbidden),
+        MAX_TOKENS, validation errors.
+        """
+        error_str = str(error).upper()
+        error_type = type(error).__name__.upper()
+
+        # Permanent errors - should NOT retry
+        if "MAX_TOKENS" in error_str:
+            return False
+        if "400" in error_str or "BAD REQUEST" in error_str:
+            return False
+        if "401" in error_str or "UNAUTHORIZED" in error_str:
+            return False
+        if "403" in error_str or "FORBIDDEN" in error_str:
+            return False
+        if "VALIDATION" in error_str or "SCHEMA" in error_str:
+            return False
+
+        # Transient errors - should retry
+        if "503" in error_str or "SERVICE UNAVAILABLE" in error_str:
+            return True
+        if "429" in error_str or "RATE LIMIT" in error_str:
+            return True
+        if "TIMEOUT" in error_str or "TIMEOUT" in error_type:
+            return True
+        if "CONNECTION" in error_str or "NETWORK" in error_str:
+            return True
+        if "READ TIMEOUT" in error_str:
+            return True
+
+        # Default: treat as transient for safety
+        return True
+
+    def _extract_retry_delay(self, error: Exception, attempt: int) -> float:
+        """Extract retry delay from 429 error or use exponential backoff.
+
+        For 429 errors, check if the API provides a retry-after delay.
+        Otherwise, use exponential backoff: 2, 4, 8 seconds.
+        """
+        error_str = str(error)
+
+        # Check for 429 rate limit with retry-after hint
+        if "429" in error_str.upper() or "RATE LIMIT" in error_str.upper():
+            # Look for retry-after in seconds (e.g., "retry after 60s")
+            import re
+            retry_match = re.search(r'retry\s+after\s+(\d+)', error_str, re.IGNORECASE)
+            if retry_match:
+                delay = int(retry_match.group(1))
+                logger.info(f"429 rate limit - using API-provided retry delay: {delay}s")
+                return min(delay, 60)  # Cap at 60 seconds max
+
+        # Exponential backoff: 2, 4, 8 seconds
+        delay = 2 ** attempt
+        logger.info(f"Using exponential backoff delay: {delay}s (attempt {attempt})")
+        return delay
+
     def _run_extraction(
         self,
         contents: list,
@@ -373,14 +546,13 @@ class GeminiExtractionService:
         email_timestamp: Optional[str],
     ) -> Dict[str, Any]:
         # Gemini intermittently returns 503/429 or a malformed/truncated
-        # JSON reply. Retry a couple of times before giving up so one bad
-        # response doesn't silently cost a whole document.
+        # JSON reply. Retry with exponential backoff for transient errors.
         parsed: Optional[_ExtractionContentResult] = None
         last_error: Optional[Exception] = None
         gemini_start_time = time.perf_counter()
         final_response = None
 
-        for attempt in range(1, 4):
+        for attempt in range(3):  # 0, 1, 2 (3 attempts total)
             try:
                 response = self.client.models.generate_content(
                     model=self.model,
@@ -430,9 +602,19 @@ class GeminiExtractionService:
                 break
             except Exception as e:
                 last_error = e
-                logger.warning(f"Gemini extraction attempt {attempt}/3 failed: {e}")
-                if attempt < 3:
-                    time.sleep(2 * attempt)
+                logger.warning(f"Gemini extraction attempt {attempt + 1}/3 failed: {e}")
+
+                # Check if error is transient and worth retrying
+                if not self._is_transient_error(e):
+                    logger.error(f"Permanent error detected - not retrying: {e}")
+                    raise  # Permanent error - fail immediately
+
+                # Calculate retry delay
+                if attempt < 2:  # Don't sleep on the last failed attempt
+                    delay = self._extract_retry_delay(e, attempt)
+                    logger.info(f"Retrying after {delay}s delay...")
+                    time.sleep(delay)
+
         if parsed is None:
             raise last_error
 
