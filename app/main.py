@@ -22,10 +22,7 @@ app = FastAPI(
     description="AI Invoice Automation System - Phase 1"
 )
 
-# Allows a separately-running frontend (e.g. React's dev server on a
-# different port) to call this API. Wide open for local development -
-# restrict allow_origins to the actual frontend's URL before this is
-# reachable by anyone other than you.
+# CORS: Allow frontend on different port. Restrict origins in production.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -35,18 +32,16 @@ app.add_middleware(
 )
 
 app.include_router(router, prefix="/api")
-# Dashboard notifications (bell + history page). Separate router file so
-# routes.py stays as it was; included before the SPA catch-all below.
+# Dashboard notifications
 app.include_router(notification_router, prefix="/api")
-# Report generation routes
+# Report generation
 app.include_router(report_router, prefix="/api")
 
 _background_task = None
 
 
 async def _background_processing_loop():
-    """Poll the inbox on a fixed interval so new invoices are picked up
-    automatically without anyone having to run process_emails.py by hand."""
+    """Poll inbox on fixed interval for automatic invoice processing."""
     interval_seconds = max(settings.background_processing_interval_minutes, 1) * 60
     logger.info(
         f"Background processing started - checking for new invoices every "
@@ -57,23 +52,19 @@ async def _background_processing_loop():
 
     while True:
         if processor.sync_paused:
-            # Paused via POST /api/sync/stop - skip this cycle entirely
-            # rather than calling process_inbox(). Checked fresh every
-            # cycle, so POST /api/sync/resume takes effect on the next one.
+            # Paused via POST /api/sync/stop - skip this cycle
             logger.debug("Background sync is paused - skipping this cycle")
         else:
             try:
-                # process_inbox() is synchronous (network + file I/O), so run it in
-                # a worker thread rather than blocking the whole event loop.
+                # Run sync in worker thread to avoid blocking event loop
                 results = await loop.run_in_executor(None, processor.process_inbox)
                 logger.info(f"Background processing run complete: {results}")
-                # Dashboard notifications. This helper never raises, so a
-                # notification problem cannot be mistaken for a failed run.
+                # Dashboard notifications (never raises)
                 await record_run_notifications(results)
             except Exception as e:
                 logger.error(f"Background processing run failed: {str(e)}")
                 await record_run_failure_notification(str(e))
-                # Don't let one bad run kill the loop - just wait and try again.
+                # Continue loop despite errors
 
         await asyncio.sleep(interval_seconds)
 
@@ -87,9 +78,8 @@ async def startup_event():
         _background_task = asyncio.create_task(_background_processing_loop())
     else:
         logger.info(
-            "Background processing is disabled - set "
-            "ENABLE_BACKGROUND_PROCESSING=true in .env to poll automatically, "
-            "or use POST /api/process to trigger a run manually."
+            "Background processing disabled. Set ENABLE_BACKGROUND_PROCESSING=true "
+            "or use POST /api/process for manual runs."
         )
 
 
@@ -112,24 +102,14 @@ async def root():
         "note": (
             "Background processing is running automatically."
             if settings.enable_background_processing
-            else "Background processing is disabled. Use POST /api/process to "
-                 "manually trigger email processing, or set "
-                 "ENABLE_BACKGROUND_PROCESSING=true in .env to automate it."
+            else "Background processing disabled. Use POST /api/process or set "
+                 "ENABLE_BACKGROUND_PROCESSING=true in .env."
         )
     }
 
 
-# Optional: serve the built React UI from this same process, so running
-# without Docker still gives you one URL for everything, with no separate
-# web server (nginx/IIS) to install. This is inert and changes nothing
-# above if invoice-ui/dist doesn't exist (e.g. you're only using the API,
-# or running the UI separately with `npm run dev` as before) - it is only
-# ever added when the folder is actually there.
-#
-# Registered LAST and deliberately does NOT touch the "/" route above -
-# GET / still always returns the JSON status block, exactly as before, so
-# the stability monitor's health check (which expects that JSON) is
-# unaffected either way.
+# Serve built React UI from this process (no separate web server needed)
+# Registered LAST - does not affect / route above
 _ui_dist = Path(__file__).resolve().parent.parent / "invoice-ui" / "dist"
 if _ui_dist.is_dir():
     logger.info(f"Serving built UI from {_ui_dist}")
@@ -137,14 +117,10 @@ if _ui_dist.is_dir():
 
     @app.get("/{full_path:path}")
     async def _serve_ui(full_path: str):
-        # Any path not already matched above (an /api/... route, "/" itself,
-        # or a real file under /assets) is a client-side route the React
-        # Router handles in the browser (e.g. /invoices, /dashboard) - hand
-        # it the same index.html and let it take over, exactly like a
-        # single-page-app web server's "SPA fallback" would.
+        # SPA fallback: client-side routes handled by React Router
         return FileResponse(_ui_dist / "index.html")
 else:
     logger.info(
-        f"No built UI found at {_ui_dist} - only the API is served. Run "
-        "`npm run build` in invoice-ui/ to also serve the UI from here."
+        f"No built UI found at {_ui_dist} - only API served. Run "
+        "`npm run build` in invoice-ui/ to serve UI from here."
     )

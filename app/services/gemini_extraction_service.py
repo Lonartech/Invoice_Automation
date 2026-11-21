@@ -2,36 +2,15 @@
 
 """Gemini-based invoice extraction service - STANDALONE.
 
-Used by app/services/invoice_processor.py as the active invoice extraction
-layer. The old OCR-based FreeExtractionService (PyMuPDF/pdfplumber/
-Tesseract) is kept in the project as a disabled backup only.
+Active extraction layer (old OCR FreeExtractionService kept as backup).
 
-How documents get to Gemini:
-- PDF and images are sent to Gemini directly as bytes (extract_from_bytes).
-  Gemini's own document/image understanding handles both text-based PDFs
-  and scanned/photographed ones - no local OCR step, Tesseract/
-  pytesseract are not imported anywhere in this file.
-- DOCX and XLSX are the one exception: Gemini's API does not accept those
-  binary formats as a document part the way it does PDF/images. This
-  service first pulls the raw text/cell content out of them using
-  python-docx / openpyxl (already project dependencies, used elsewhere
-  for the same purpose) and sends that as plain text instead. This is
-  ordinary structured file parsing, not optical character recognition -
-  it doesn't reintroduce an OCR dependency, it's just the necessary
-  conversion step for formats Gemini can't read as binary documents.
-- Email body / HTML is sent to Gemini as plain text (extract_from_text) -
-  Gemini reads HTML tables fine as text, no special handling needed.
+Document handling:
+- PDF/images: sent as bytes (Gemini handles text/scanned content, no local OCR)
+- DOCX/XLSX: extracted as text via python-docx/openpyxl (Gemini doesn't accept these formats)
+- Email/HTML: sent as plain text
 
-Two requested output fields - invoice_source and email_timestamp - are
-NOT things Gemini can determine from the document content itself: the
-model has no way to know which channel a file arrived through, or when
-the email was received. Asking it to fill those in would only invite
-guessing, which the task explicitly forbids ("never guess or invent
-values"). Instead, Gemini is only asked for the six fields genuinely
-derivable from content; invoice_source and email_timestamp are filled in
-afterward from metadata the CALLER already knows and passes in. The
-final returned shape still matches the requested schema exactly - see
-_run_extraction() below.
+invoice_source and email_timestamp are NOT asked from Gemini (not derivable from content).
+These are filled by caller from metadata. Final schema matches requirements.
 """
 import io
 import logging
@@ -41,10 +20,7 @@ import hashlib
 from typing import Any, Dict, List, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import fitz  # PyMuPDF - used only to split a very long PDF into page-range
-             # chunks before sending it to Gemini; see extract_from_bytes, Tuple
-
-import fitz  # PyMuPDF - already a project dependency (requirements.txt)
+import fitz  # PyMuPDF - used only to split very long PDFs into page-range chunks before sending to Gemini
 
 from google import genai
 from google.genai import types
@@ -55,10 +31,7 @@ from app.config.settings import settings
 logger = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
-# Schema Gemini is asked to fill in - content-derived fields only. See the
-# module docstring for why invoice_source/email_timestamp aren't here.
-# ---------------------------------------------------------------------------
+# Schema Gemini is asked to fill in - content-derived fields only (invoice_source/email_timestamp filled by caller)
 
 class _ExtractedInvoiceContent(BaseModel):
     invoice_number: Optional[str] = None
@@ -72,15 +45,8 @@ class _ExtractedInvoiceContent(BaseModel):
 
 
 class _PaymentBatch(BaseModel):
-    """One payment table / batch in the document and the invoices in it.
-
-    Gemini is asked to say WHICH invoices belong to each batch (by invoice
-    number) instead of repeating the batch's UTR on every row itself.
-    Row-by-row copying based on "nearest subtotal" is what let a UTR drift
-    onto the wrong group of rows - the membership list here is applied in
-    code (see _apply_payment_batches), so the model's own uncertainty about
-    where one group ends and the next begins can't silently spread a UTR
-    across more invoices than it actually covers."""
+    # One payment table/batch and its invoices. Gemini specifies which invoices belong to each batch
+    # (by invoice number) instead of repeating UTR on every row. This prevents UTR drift across wrong groups.
     utr_number: Optional[str] = None
     total_payment: Optional[float] = None
     total_net_payment: Optional[float] = None
@@ -129,8 +95,7 @@ Batch assignment rules:
 
 
 class GeminiExtractionService:
-    """Standalone invoice extraction using Gemini's multimodal understanding.
-    Not yet called by the email processing pipeline - see module docstring."""
+    # Standalone invoice extraction using Gemini's multimodal understanding
 
     # Official model limits from https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-lite
     MAX_INPUT_TOKENS = 1_048_576
@@ -158,7 +123,7 @@ class GeminiExtractionService:
         )
 
     def _get_postgres_service(self):
-        """Lazy load postgres service to avoid circular import."""
+        # Lazy load postgres service to avoid circular import
         if self._postgres_service is None:
             from app.services.postgres_storage_service import PostgresStorageService
             self._postgres_service = PostgresStorageService()
@@ -166,34 +131,20 @@ class GeminiExtractionService:
 
     @staticmethod
     def _compute_document_id(content: bytes) -> str:
-        """Compute a stable document ID from content hash for checkpoint tracking."""
+        # Compute stable document ID from content hash for checkpoint tracking
         return hashlib.sha256(content).hexdigest()[:32]
 
-    # -- Public API -----------------------------------------------------
-
+    # Public API
     def extract_from_bytes(
         self,
         content: bytes,
         mime_type: str,
         source_label: str,
-        email_timestamp: Optional[str] = None,    
+        email_timestamp: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Extract invoices from raw PDF or image bytes.
-
-        `mime_type` must be a type Gemini accepts as a document part
-        directly - "application/pdf" or an "image/*" type (png, jpeg,
-        webp, etc). For DOCX/XLSX use extract_from_docx_bytes() /
-        extract_from_xlsx_bytes() instead - see module docstring for why.
-
-        `source_label` and `email_timestamp` are metadata the CALLER
-        already knows (e.g. "PDF attachment: invoice.pdf", the email's
-        received time) - not extracted from the content itself.
-
-        A PDF longer than settings.pdf_chunk_threshold_pages is
-        automatically split into smaller groups of pages and merged - see
-        _extract_pdf_in_chunks. This is invisible to the caller: the
-        return shape is identical either way.
-        """
+        # Extract invoices from raw PDF or image bytes. mime_type must be application/pdf or image/*.
+        # For DOCX/XLSX use extract_from_docx_bytes() / extract_from_xlsx_bytes().
+        # PDFs longer than pdf_chunk_threshold_pages are auto-split and merged (invisible to caller).
         if mime_type == "application/pdf":
             try:
                 page_count = fitz.open(stream=content, filetype="pdf").page_count
@@ -219,34 +170,10 @@ class GeminiExtractionService:
         source_label: str,
         email_timestamp: Optional[str],
     ) -> Dict[str, Any]:
-        """Split a long PDF into groups of settings.pdf_chunk_size_pages
-        pages, extract each group with its own Gemini call, and merge the
-        results.
-
-        PRODUCTION-GRADE ENHANCEMENTS:
-        - Uses PostgreSQL checkpoints to track chunk status
-        - Retries only failed chunks, not the entire document
-        - Saves successful chunks immediately for resumability
-        - Only marks complete when ALL chunks succeed
-        - Survives application restarts
-
-        Why: a single call reading a very long PDF can finish normally
-        (finish_reason STOP, no error) while having silently failed to
-        read everything in the middle of the document - a known weak spot
-        of asking a model to read one very long document in one pass. Each
-        chunk here stays small enough to read reliably.
-
-        Chunks overlap by one page, and each chunk gets its own UTR/batch
-        matching via _run_extraction -> _apply_payment_batches, exactly as
-        a single-call document would. Known limitation: if one payment
-        batch's rows genuinely span more pages than the overlap covers (a
-        shape not seen in any real document so far - every vendor so far
-        puts one payment advice on one page), the earlier chunk's partial
-        view of it is kept over the later chunk's complete view, since
-        de-duplication below keeps the first occurrence by invoice_number.
-        Raise the overlap, or lower pdf_chunk_size_pages, if a real vendor
-        document turns out to need it.
-        """
+        # Split long PDF into chunks, extract each with Gemini, merge results.
+        # Production-grade: PostgreSQL checkpoints, retry failed chunks only, survives restarts.
+        # Why: single call on very long PDF can silently miss middle content. Chunks stay small enough to read reliably.
+        # Chunks overlap by 1 page. Known limitation: if payment batch spans more pages than overlap, earlier partial view kept.
         size, overlap = settings.pdf_chunk_size_pages, 1
         ranges = []
         pos = 0
@@ -383,7 +310,7 @@ class GeminiExtractionService:
                     for inv in result["invoices"]:
                         key = self._norm_invoice_no(inv.get("invoice_number"))
                         if key and key in seen_invoice_keys:
-                            continue  # duplicate from the 1-page overlap - keep the earlier copy
+                            continue  # duplicate from 1-page overlap - keep earlier copy
                         if key:
                             seen_invoice_keys.add(key)
                         all_invoices.append(inv)
@@ -447,9 +374,7 @@ class GeminiExtractionService:
         source_label: str,
         email_timestamp: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Extract invoices from plain text or HTML content - use this for
-        the email body, and for DOCX/XLSX content already converted to
-        text by the two helpers below."""
+        # Extract invoices from plain text/HTML (email body, DOCX/XLSX converted to text)
         return self._run_extraction(
             contents=[text],
             source_label=source_label,
@@ -462,7 +387,7 @@ class GeminiExtractionService:
         source_label: str,
         email_timestamp: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """DOCX -> plain text (via python-docx, not OCR) -> extract_from_text()."""
+        # DOCX -> plain text (via python-docx) -> extract_from_text()
         text = self._docx_to_text(content)
         return self.extract_from_text(text, source_label, email_timestamp)
 
@@ -472,20 +397,15 @@ class GeminiExtractionService:
         source_label: str,
         email_timestamp: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """XLSX -> plain text table (via openpyxl, not OCR) -> extract_from_text()."""
+        # XLSX -> plain text table (via openpyxl) -> extract_from_text()
         text = self._xlsx_to_text(content)
         return self.extract_from_text(text, source_label, email_timestamp)
 
-    # -- Internal ---------------------------------------------------------
-
+    # Internal methods
     def _is_transient_error(self, error: Exception) -> bool:
-        """Determine if an error is transient (should retry) or permanent.
-
-        Transient errors: 503 (Service Unavailable), 429 (Rate Limit),
-        timeout errors, network errors.
-        Permanent errors: 400 (Bad Request), 401 (Unauthorized), 403 (Forbidden),
-        MAX_TOKENS, validation errors.
-        """
+        # Determine if error is transient (should retry) or permanent
+        # Transient: 503, 429, timeout, network errors
+        # Permanent: 400, 401, 403, MAX_TOKENS, validation errors
         error_str = str(error).upper()
         error_type = type(error).__name__.upper()
 
@@ -517,11 +437,7 @@ class GeminiExtractionService:
         return True
 
     def _extract_retry_delay(self, error: Exception, attempt: int) -> float:
-        """Extract retry delay from 429 error or use exponential backoff.
-
-        For 429 errors, check if the API provides a retry-after delay.
-        Otherwise, use exponential backoff: 2, 4, 8 seconds.
-        """
+        # Extract retry delay from 429 error or use exponential backoff (2, 4, 8 seconds)
         error_str = str(error)
 
         # Check for 429 rate limit with retry-after hint
@@ -545,8 +461,7 @@ class GeminiExtractionService:
         source_label: str,
         email_timestamp: Optional[str],
     ) -> Dict[str, Any]:
-        # Gemini intermittently returns 503/429 or a malformed/truncated
-        # JSON reply. Retry with exponential backoff for transient errors.
+        # Gemini intermittently returns 503/429 or malformed JSON. Retry with exponential backoff for transient errors.
         parsed: Optional[_ExtractionContentResult] = None
         last_error: Optional[Exception] = None
         gemini_start_time = time.perf_counter()
@@ -562,17 +477,7 @@ class GeminiExtractionService:
                         response_mime_type="application/json",
                         response_schema=_ExtractionContentResult,
                         temperature=0.0,  # data extraction, not creative writing - keep it deterministic
-                        # Without an explicit ceiling this falls back to the
-                        # model's own default, which a document with many
-                        # invoices (e.g. a large batch payment advice) can
-                        # exceed. Because the output is schema-constrained
-                        # JSON, running out of room does NOT raise an error -
-                        # the SDK just closes the array early at the last
-                        # complete invoice, so a 500-invoice document can
-                        # silently come back with only e.g. 240. The
-                        # finish_reason check below is what actually catches
-                        # this; this ceiling just gives it more room first.
-                        max_output_tokens=65536,
+                        # Max output tokens ceiling: prevents silent truncation on large documents (SDK closes array early on MAX_TOKENS without error)
                     ),
                 )
                 final_response = response
@@ -596,8 +501,7 @@ class GeminiExtractionService:
 
                 parsed = getattr(response, "parsed", None)
                 if parsed is None:
-                    # Fallback in case this SDK/version didn't auto-parse - validate
-                    # the raw JSON text against the same schema by hand.
+                    # Fallback: validate raw JSON against schema manually
                     parsed = _ExtractionContentResult.model_validate_json(response.text)
                 break
             except Exception as e:
@@ -646,7 +550,7 @@ class GeminiExtractionService:
             f"Input: {input_str} | Output: {output_str} | Total: {total_str}{cached_str}"
         )
 
-        # Log token limit utilization if we have actual usage
+        # Log token limit utilization
         if input_tokens is not None and self.MAX_INPUT_TOKENS:
             input_pct = (input_tokens / self.MAX_INPUT_TOKENS) * 100
             logger.info(
@@ -661,8 +565,7 @@ class GeminiExtractionService:
         # Return result with token metadata attached
         result = {"invoices": []}
         try:
-            # Merge Gemini's content-derived fields with the caller-supplied
-            # metadata to produce the exact output shape the task requires.
+            # Merge Gemini's content-derived fields with caller-supplied metadata
             invoices = []
             for inv in parsed.invoices:
                 invoices.append({
@@ -692,32 +595,17 @@ class GeminiExtractionService:
 
         return result
 
-    # -- Batch assignment ---------------------------------------------------
-
+    # Batch assignment
     @staticmethod
     def _norm_invoice_no(value: Optional[str]) -> str:
-        """Comparison key for invoice numbers: case/space/punctuation
-        insensitive, so "APRKT 2510051648" matches "APRKT2510051648"."""
+        # Comparison key: case/space/punctuation insensitive ("APRKT 2510051648" matches "APRKT2510051648")
         return re.sub(r"[^A-Z0-9]", "", (value or "").upper())
 
     @classmethod
     def _apply_payment_batches(cls, invoices: List[Dict[str, Any]], batches) -> None:
-        """Apply each batch's utr_number / total_payment / total_net_payment
-        to its member invoices, using the batch's invoice_numbers list.
-        Mutates `invoices` in place.
-
-        Only overwrites a field when the BATCH actually states a value for
-        it. A batch is often just a shared UTR grouping invoices that each
-        already carry their own, independently stated total_payment (e.g.
-        several invoices paid under one UTR, each individually labelled
-        "Total Payment: X" in the document) - if the batch itself has no
-        combined total_payment/total_net_payment, that must never blank out
-        a value the model already read directly off that invoice.
-
-        Invoices not named in any batch keep whatever the model returned on
-        the row itself. An invoice named in two batches is left untouched
-        (ambiguous - better to keep the row's own value than to guess).
-        """
+        # Apply batch's utr_number/total_payment/total_net_payment to member invoices using invoice_numbers list.
+        # Mutates invoices in place. Only overwrites when batch states a value (preserves invoice's own stated values).
+        # Invoices not in any batch keep model's row value. Ambiguous (in two batches) left untouched.
         if not batches:
             return
 

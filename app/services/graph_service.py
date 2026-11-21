@@ -11,8 +11,7 @@ from app.utils.logging_config import logger
 class GraphService:
     """Microsoft Graph API service for email and attachment handling."""
 
-    # Refresh the token this many seconds *before* it actually expires,
-    # so we never fire off a request with a token that dies mid-flight.
+    # Refresh token before expiry (seconds buffer)
     TOKEN_REFRESH_BUFFER_SECONDS = 300
 
     def __init__(self):
@@ -22,13 +21,11 @@ class GraphService:
         self.mailbox = settings.outlook_mailbox
         self.scopes = ["https://graph.microsoft.com/.default"]
         self.access_token: Optional[str] = None
-        # Unix timestamp (seconds) after which the current access_token
-        # should be treated as expired and refreshed before use.
+        # Unix timestamp when token expires (refresh before this)
         self.token_expires_at: float = 0
 
     def _get_access_token(self) -> str:
-        """Get a fresh Microsoft Graph access token using client credentials flow,
-        and record when it expires so callers know when to refresh it."""
+        """Get fresh Graph access token and record expiry time."""
         if not all([self.client_id, self.client_secret, self.tenant_id]):
             raise ValueError("Microsoft Graph credentials not configured")
 
@@ -49,8 +46,7 @@ class GraphService:
 
         if "access_token" in result:
             self.access_token = result["access_token"]
-            # Microsoft tokens typically last ~3600s; fall back to a
-            # conservative 3600 if expires_in is ever missing.
+            # Tokens typically last ~3600s; fallback to 3600 if missing
             expires_in = result.get("expires_in", 3600)
             self.token_expires_at = time.time() + expires_in - self.TOKEN_REFRESH_BUFFER_SECONDS
             logger.info(f"Successfully obtained Microsoft Graph access token (expires in {expires_in}s)")
@@ -62,18 +58,13 @@ class GraphService:
             raise Exception(f"Authentication failed: {error} - {error_description}")
 
     def _ensure_valid_token(self, force_refresh: bool = False) -> str:
-        """Return a valid access token, transparently refreshing it if we
-        don't have one yet or it's about to expire (or force_refresh is set,
-        e.g. after a 401 tells us the token was rejected)."""
+        """Return valid token, refreshing if expired or force_refresh set."""
         if force_refresh or not self.access_token or time.time() >= self.token_expires_at:
             self._get_access_token()
         return self.access_token
 
     def _make_graph_request(self, endpoint: str, method: str = "GET", data: Optional[Dict] = None, params: Optional[Dict] = None) -> Any:
-        """Make a request to Microsoft Graph API. Proactively refreshes the
-        token when it's near expiry, and if Graph still rejects it with a
-        401 (e.g. token revoked early, clock drift), fetches a brand new
-        token and retries the request exactly once before giving up."""
+        """Make Graph API request with auto-refresh and 401 retry."""
         self._ensure_valid_token()
 
         url = f"https://graph.microsoft.com/v1.0{endpoint}"

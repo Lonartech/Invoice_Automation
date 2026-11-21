@@ -10,9 +10,7 @@ from app.services.graph_service import GraphService
 from app.services.gemini_extraction_service import GeminiExtractionService
 from app.services.postgres_storage_service import PostgresStorageService
 
-# OLD OCR-BASED EXTRACTION
-# Kept as backup for now.
-# Gemini is currently used for invoice extraction.
+# OLD OCR-BASED EXTRACTION (kept as backup, not used)
 # from app.services.free_extraction_service import FreeExtractionService
 # from app.services.document_processor import DocumentProcessor
 
@@ -24,52 +22,33 @@ from app.utils.document_dedup_tracker import DocumentDedupTracker
 from app.config.settings import settings
 from app.utils.logging_config import logger
 
-# Image extensions handled by the same Gemini multimodal path as PDFs, but
-# reported with a different `source` value.
+# Image extensions (same Gemini path as PDFs, different source value)
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.tiff', '.bmp')
 
 
 class InvoiceProcessor:
-    """Main invoice processing orchestrator."""
+    # Main invoice processing orchestrator
 
     def __init__(self):
         self.graph_service = GraphService()
 
-        # OLD OCR-BASED EXTRACTION
-        # Kept as backup for now.
-        # Gemini is currently used for invoice extraction.
+        # OLD OCR-BASED EXTRACTION (kept as backup, not used)
         # self.document_service = FreeExtractionService()
         # self.document_processor = DocumentProcessor()
 
-        # Extraction/understanding is delegated entirely to Gemini - see
-        # GeminiExtractionService. No local OCR (Tesseract/pytesseract) is
-        # used anywhere in the ACTIVE pipeline anymore; Gemini's own
-        # multimodal understanding handles scanned/photographed content
-        # directly. The old OCR-based FreeExtractionService/DocumentProcessor
-        # classes above are commented out, not deleted - their files
-        # (app/services/free_extraction_service.py, app/utils/table_extraction.py,
-        # app/services/document_processor.py) are untouched and can be
-        # restored by uncommenting the two lines above and the __init__
-        # lines below, and switching the call sites in _process_attachment/
-        # _process_email_body back to the old method names.
+        # Extraction delegated to Gemini (no local OCR needed)
         self.document_service = GeminiExtractionService()
-        # PostgreSQL is the only storage backend. (This app previously
-        # supported an Excel output file and a "dual" write mode for
-        # verifying PostgreSQL against it during migration - both were
-        # removed once PostgreSQL was confirmed correct.)
+        # PostgreSQL is the only storage backend (Excel/dual mode removed)
         self.postgres_service = PostgresStorageService()
 
-        # The storage service duplicate-checks and document-dedup decisions
-        # are based on.
+        # Primary storage for duplicate-checks and document-dedup
         self.primary_storage = self.postgres_service
 
         self.timestamp_tracker = TimestampTracker()
         self.document_dedup_tracker = DocumentDedupTracker()
 
     def _is_document_processed(self, content_hash: str) -> bool:
-        """Document-level dedup check. Uses PostgreSQL's real unique
-        constraint when available (race-safe across concurrent requests),
-        otherwise falls back to the Phase 1 JSON-file tracker."""
+        # Document-level dedup check via PostgreSQL or JSON tracker fallback
         if self.postgres_service:
             return self.postgres_service.is_document_processed(content_hash)
         return self.document_dedup_tracker.is_processed(content_hash)
@@ -81,10 +60,7 @@ class InvoiceProcessor:
             self.document_dedup_tracker.mark_processed(content_hash)
 
     def _process_single_email(self, message: Dict[str, Any], received_dt: Optional[datetime]) -> Dict[str, Any]:
-        """Process a single email - designed to be called in parallel.
-
-        Returns a dict with aggregated results for this email only.
-        """
+        # Process single email (parallel-safe). Returns aggregated results
         message_id = message.get("id")
         subject = message.get("subject", "No Subject")
         email_start_time = time.perf_counter()

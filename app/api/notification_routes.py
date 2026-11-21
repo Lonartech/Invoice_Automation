@@ -45,8 +45,6 @@ async def _run(func, *args):
 
 
 def _unavailable(action: str, error: Exception) -> HTTPException:
-    # Logged at WARNING (not ERROR): the stability monitor alerts on ERROR
-    # lines, and a dashboard hiccup should not page anyone.
     logger.warning(f"Notifications: could not {action}: {error}")
     return HTTPException(status_code=503, detail="Notifications are temporarily unavailable")
 

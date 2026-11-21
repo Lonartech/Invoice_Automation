@@ -19,15 +19,10 @@ router = APIRouter()
 # Initialize processor
 processor = InvoiceProcessor()
 
-# Shared pause flag for the background sync loop (see app/main.py's
-# _background_processing_loop, which checks this each cycle). Lives on the
-# processor instance since routes.py and main.py both already import it -
-# simplest way to share this one bit of state without a new module.
+# Shared pause flag for background sync (checked by main.py each cycle)
 processor.sync_paused = False
 
-# QAService is created lazily (only on the first /api/qa call, not at
-# import time) so the app still starts fine even if GEMINI_API_KEY isn't
-# set - you just can't use the Q&A page until it is.
+# QAService created lazily (first /api/qa call) to allow startup without GEMINI_API_KEY
 _qa_service = None
 
 
@@ -49,8 +44,7 @@ class LoginRequest(BaseModel):
 
 
 # ---------- Unauthenticated ----------
-# Only /health and /auth/login work without being logged in. Every other
-# endpoint below requires `user: str = Depends(require_auth)`.
+# Only /health and /auth/login work without login. Others require `user: str = Depends(require_auth)`.
 
 @router.get("/health")
 async def health_check():
@@ -64,14 +58,11 @@ async def health_check():
 
 @router.post("/auth/login")
 async def login(body: LoginRequest, response: Response):
-    """Check username/password against .env and, if correct, set a signed
-    session cookie. The cookie is httpOnly - JavaScript can never read it,
-    which is what actually protects it from being stolen via XSS."""
+    """Check credentials and set httpOnly session cookie (XSS-protected)."""
     try:
         ok = authenticate(body.username, body.password)
     except ValueError as e:
-        # ADMIN_USERNAME/ADMIN_PASSWORD not set in .env - a config
-        # problem, not a wrong-password problem, so 503 not 401.
+        # Config problem (credentials not set), not auth failure -> 503
         raise HTTPException(status_code=503, detail=str(e))
 
     if not ok:
@@ -89,8 +80,7 @@ async def login(body: LoginRequest, response: Response):
         httponly=True,
         samesite="lax",
         max_age=TOKEN_TTL_HOURS * 60 * 60,
-        # secure=True should be added once this is served over HTTPS -
-        # left off for now since local development is plain HTTP.
+        # Add secure=True when served over HTTPS
     )
     logger.info(f"Admin login: {body.username}")
     return {"username": body.username}

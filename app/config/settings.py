@@ -28,15 +28,13 @@ class Settings(BaseSettings):
     microsoft_tenant_id: Optional[str] = None
     outlook_mailbox: Optional[str] = None
 
-    # PostgreSQL - the only storage backend.
+    # PostgreSQL
     postgres_host: str = "localhost"
     postgres_port: int = 5432
     postgres_db: Optional[str] = None
     postgres_user: Optional[str] = None
     postgres_password: Optional[str] = None
-    # Optional - only needed for a managed/cloud Postgres (e.g. Neon) that
-    # requires SSL. Leave unset for a local/native PostgreSQL; nothing
-    # changes for you if you don't set this in .env.
+    # SSL mode for cloud Postgres (e.g. Neon). Leave unset for local.
     postgres_sslmode: Optional[str] = None
 
     # Gemini (Part 4 - Q&A over invoice data)

@@ -1,21 +1,10 @@
 """Dashboard notification service.
 
-Stores notifications in their own `notifications` table (the `invoices`
-table and every other existing table are never touched) and turns the
-result of an invoice-processing run into notifications.
-
-Design rules (see the notes in each method):
-  * It REUSES the existing PostgreSQL connection pool - no new connection
-    string, no new credentials, no new database library.
-  * Creating a notification NEVER raises. A dashboard problem must not be
-    able to interrupt invoice processing. Failures are logged at WARNING
-    level (not ERROR), because the Telegram stability monitor treats ERROR
-    lines in logs/app.log as alerts.
-  * It never calls Telegram. Telegram alerts come from the separate
-    stability_monitor process and are left completely alone, so the two
-    systems cannot affect each other.
-  * Only events that can be read directly from the results dict returned
-    by InvoiceProcessor.process_inbox() are turned into notifications.
+Stores notifications in a separate table and auto-deletes after 24 hours.
+Design rules:
+  * Reuses existing PostgreSQL connection pool
+  * Creating a notification NEVER raises (logged at WARNING)
+  * Only events from InvoiceProcessor.process_inbox() results
 """
 
 import hashlib
@@ -25,9 +14,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
-# Standard logging (not app.utils.logging_config) so this module has no
-# import-time dependency on the app settings. Records still reach
-# logs/app.log because the root logger is configured by the app.
+# Standard logging (no import-time dependency on app settings)
 logger = logging.getLogger("app.notifications")
 
 SEVERITIES = ("success", "warning", "error", "system")
@@ -41,18 +28,12 @@ NOTIFICATION_TYPES = (
     "run_recovered",       # first clean run after a failed one
 )
 
-# Months are measured in this time zone (matches the IST display the app
-# already uses). Postgres does the month maths, so 28/29/30/31-day months
-# need no special handling.
-MONTH_TIMEZONE = "Asia/Kolkata"
-
-# How many error notifications one run may create (the rest are summarised).
+# Max error notifications per run (rest are summarised)
 MAX_ERROR_NOTIFICATIONS_PER_RUN = 5
 MAX_TEXT_LENGTH = 300
-# A DB call from here waits at most this long for a pool connection, so a
-# busy/slow database can never hold up the invoice pipeline for long.
+# DB connection timeout (prevents slow DB from blocking pipeline)
 POOL_TIMEOUT_SECONDS = 5
-# Monthly clean-up is cheap but only needs to run now and then.
+# Cleanup runs at most every 6 hours
 CLEANUP_MIN_INTERVAL_SECONDS = 6 * 60 * 60
 
 FATAL_PREFIX = "Fatal error during inbox processing"
@@ -73,19 +54,20 @@ CREATE TABLE IF NOT EXISTS notifications (
 """
 
 CREATE_NOTIFICATION_INDEXES = [
-    # Newest-first listing.
+    # Newest-first listing
     "CREATE INDEX IF NOT EXISTS idx_notifications_created_at "
     "ON notifications (created_at DESC, id DESC)",
-    # Unread count / unread-only listing.
+    # Unread-only listing
     "CREATE INDEX IF NOT EXISTS idx_notifications_unread "
     "ON notifications (id) WHERE is_read = FALSE",
-    # Same event can never be stored twice (retry protection).
+    # Prevent duplicate events (retry protection)
     "CREATE UNIQUE INDEX IF NOT EXISTS uq_notifications_event_key "
     "ON notifications (event_key) WHERE event_key IS NOT NULL",
 ]
 
 
 def _short(text: Any, limit: int = MAX_TEXT_LENGTH) -> str:
+    # Truncate text to limit, adding "..." if needed
     text = " ".join(str(text if text is not None else "").split())
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
@@ -98,8 +80,7 @@ def _int(value: Any) -> int:
 
 
 def _error_key(error: Dict[str, Any]) -> str:
-    """Stable identity for one failure, so the same failing attachment that
-    is retried every cycle produces ONE notification, not one per cycle."""
+    # Stable identity for one failure (prevents duplicate notifications on retry)
     raw = "|".join(
         str(error.get(k, "")) for k in ("email_id", "attachment_id", "filename", "error")
     )
@@ -107,12 +88,8 @@ def _error_key(error: Dict[str, Any]) -> str:
 
 
 def build_run_notifications(results: Dict[str, Any], run_id: str) -> List[Dict[str, Any]]:
-    """Pure function: process_inbox() results -> list of notification dicts.
-
-    Mirrors how the stability monitor describes the same run for Telegram
-    (same counters, same categories). Empty runs and runs with no invoice
-    data and no errors produce nothing.
-    """
+    # Convert process_inbox() results to notification dicts
+    # Empty runs produce nothing
     out: List[Dict[str, Any]] = []
     emails = _int(results.get("emails_processed"))
     atts = _int(results.get("attachments_processed"))
@@ -121,7 +98,7 @@ def build_run_notifications(results: Dict[str, Any], run_id: str) -> List[Dict[s
     dup_docs = _int(results.get("documents_skipped_duplicate"))
     errors = results.get("errors") or []
 
-    # --- per-failure notifications (deduplicated across retries) -------
+    # Per-failure notifications (deduplicated across retries)
     shown = 0
     for err in errors:
         if not isinstance(err, dict):
@@ -147,7 +124,7 @@ def build_run_notifications(results: Dict[str, Any], run_id: str) -> List[Dict[s
             "event_key": f"errmore:{run_id}",
         })
 
-    # --- one summary notification per run ------------------------------
+    # One summary notification per run
     not_stored = max(found - stored, 0)
     counts = f"Emails: {emails}, attachments: {atts}, invoices found: {found}, stored: {stored}."
     if dup_docs:
@@ -191,16 +168,12 @@ class NotificationService:
         self._schema_ready = False
         self._schema_lock = threading.Lock()
         self._last_cleanup = 0.0
-        # In-memory only: lets us send ONE "failed" and ONE "recovered"
-        # notification per outage instead of one per cycle. Resets on restart.
+        # In-memory flag: send ONE "failed" and ONE "recovered" notification per outage
         self._last_run_failed = False
 
-    # ------------------------------------------------------------------
-    # Schema
-    # ------------------------------------------------------------------
+    # Schema management
     def ensure_schema(self):
-        """Create the table/indexes if missing. Create-only and re-runnable:
-        nothing is dropped, altered or truncated."""
+        # Create table/indexes if missing (create-only, safe to re-run)
         if self._schema_ready:
             return
         with self._schema_lock:
@@ -215,43 +188,36 @@ class NotificationService:
             self._schema_ready = True
             logger.info("Notifications table ready")
 
-    def cleanup_previous_months(self) -> int:
-        """Delete notifications created before the 1st of the CURRENT month
-        (in MONTH_TIMEZONE). Touches only the notifications table. Month
-        lengths are handled by Postgres' date_trunc, not by us."""
+    def cleanup_old_notifications(self) -> int:
+        # Delete notifications older than 24 hours
         self.ensure_schema()
         with self.pool.connection(timeout=POOL_TIMEOUT_SECONDS) as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "DELETE FROM notifications WHERE created_at < "
-                    "(date_trunc('month', now() AT TIME ZONE %s) AT TIME ZONE %s)",
-                    (MONTH_TIMEZONE, MONTH_TIMEZONE),
+                    "DELETE FROM notifications WHERE created_at < now() - interval '24 hours'"
                 )
                 deleted = cur.rowcount
             conn.commit()
         if deleted:
-            logger.info(f"Removed {deleted} notification(s) from previous months")
+            logger.info(f"Removed {deleted} notification(s) older than 24 hours")
         return deleted
 
     def _maybe_cleanup(self):
-        """Throttled, never raises."""
+        # Throttled cleanup, never raises
         now = time.monotonic()
         if self._last_cleanup and now - self._last_cleanup < CLEANUP_MIN_INTERVAL_SECONDS:
             return
         self._last_cleanup = now
         try:
-            self.cleanup_previous_months()
+            self.cleanup_old_notifications()
         except Exception as e:
             logger.warning(f"Notification clean-up skipped: {e}")
 
-    # ------------------------------------------------------------------
-    # Writing
-    # ------------------------------------------------------------------
+    # Writing operations
     def create(self, notification_type: str, severity: str, title: str,
                message: str = "", invoice_id: Optional[int] = None,
                event_key: Optional[str] = None) -> Optional[int]:
-        """Store one notification. NEVER raises. Returns the new id, or None
-        if it was not stored (duplicate event_key or a failure)."""
+        # Store one notification. NEVER raises. Returns new id or None (duplicate/failure)
         try:
             if severity not in SEVERITIES:
                 severity = "system"
@@ -275,8 +241,7 @@ class NotificationService:
             return None
 
     def record_run(self, results: Dict[str, Any]):
-        """Create notifications for one finished process_inbox() run.
-        NEVER raises."""
+        # Create notifications for one process_inbox() run. NEVER raises.
         try:
             run_id = uuid.uuid4().hex
             errors = results.get("errors") or []
@@ -296,14 +261,14 @@ class NotificationService:
             logger.warning(f"Could not record run notifications: {e}")
 
     def record_run_failure(self, error_text: str):
-        """The whole background/manual run raised. NEVER raises."""
+        # The whole background/manual run raised. NEVER raises.
         try:
             self._record_failure(error_text, uuid.uuid4().hex)
         except Exception as e:
             logger.warning(f"Could not record run-failure notification: {e}")
 
     def _record_failure(self, error_text: Any, run_id: str):
-        # Only the FIRST failure of an outage is announced.
+        # Only announce FIRST failure of an outage
         if self._last_run_failed:
             return
         self._last_run_failed = True
@@ -322,10 +287,7 @@ class NotificationService:
             event_key=f"recover:{run_id}",
         )
 
-    # ------------------------------------------------------------------
-    # Reading / updating (these RAISE on DB errors so the API can answer
-    # with a proper error instead of pretending there is no data)
-    # ------------------------------------------------------------------
+    # Reading/updating (RAISE on DB errors for proper API error handling)
     def get_unread_count(self) -> int:
         self.ensure_schema()
         self._maybe_cleanup()
@@ -383,7 +345,7 @@ class NotificationService:
                 "limit": limit, "offset": offset}
 
     def mark_read(self, notification_id: int) -> bool:
-        """Idempotent. Returns False only if the id does not exist."""
+        # Mark as read. Idempotent. Returns False if id doesn't exist
         self.ensure_schema()
         with self.pool.connection(timeout=POOL_TIMEOUT_SECONDS) as conn:
             with conn.cursor() as cur:

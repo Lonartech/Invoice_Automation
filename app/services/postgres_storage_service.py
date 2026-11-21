@@ -1,11 +1,9 @@
 """PostgreSQL storage service - the only storage backend.
 
-Handles the 8 canonical invoice fields, with these business rules:
-  - Money (Decimal) -> NUMERIC(18,2), never FLOAT/REAL.
-  - Invoice date -> DATE.
-  - A missing value -> a real SQL NULL (see to_display_value() below for
-    converting back to the "Null" business convention used elsewhere,
-    e.g. when displaying a record).
+Handles 8 canonical invoice fields:
+  - Money (Decimal) -> NUMERIC(18,2), never FLOAT/REAL
+  - Invoice date -> DATE
+  - Missing values -> SQL NULL
 """
 
 from typing import Any, Dict, List, Optional
@@ -17,8 +15,7 @@ from psycopg_pool import ConnectionPool
 from app.config.settings import settings
 from app.utils.logging_config import logger
 
-# The same 8 canonical fields as InvoiceRecord.REQUIRED_COLUMNS.
-# Order matters here - it drives both the CREATE TABLE and the INSERT statement.
+# 8 canonical fields (order matters for CREATE TABLE and INSERT)
 INVOICE_COLUMNS = [
     "utr_no",         # TEXT
     "invoice_number",  # TEXT
@@ -47,11 +44,9 @@ CREATE TABLE IF NOT EXISTS invoices (
 );
 """
 
-# Indexes to make duplicate lookups fast - NOT hard uniqueness constraints.
+# Indexes for fast duplicate lookups (not hard uniqueness constraints)
 
-# Migration for databases created before total_net_payment existed.
-# CREATE TABLE IF NOT EXISTS does not touch an existing table, so the
-# column has to be added explicitly. Safe to run on every start.
+# Migration: add total_net_payment column for old databases
 ADD_TOTAL_NET_PAYMENT_COLUMN = """
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS total_net_payment NUMERIC(18,2);
 """
@@ -61,8 +56,7 @@ CREATE INDEX IF NOT EXISTS idx_invoices_invoice_number ON invoices (invoice_numb
 CREATE INDEX IF NOT EXISTS idx_invoices_vendor_name_lower ON invoices (lower(vendor_name));
 """
 
-# Document-level duplicate detection (has this exact email body / attachment
-# content already been processed?)
+# Document-level duplicate detection
 CREATE_PROCESSED_DOCUMENTS_TABLE = """
 CREATE TABLE IF NOT EXISTS processed_documents (
     content_hash TEXT PRIMARY KEY,
@@ -70,7 +64,7 @@ CREATE TABLE IF NOT EXISTS processed_documents (
 );
 """
 
-# Processing checkpoint table for PDF chunk tracking
+# PDF chunk tracking checkpoint table
 CREATE_PROCESSING_CHECKPOINTS_TABLE = """
 CREATE TABLE IF NOT EXISTS processing_checkpoints (
     document_id TEXT NOT NULL,
@@ -90,7 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_checkpoints_document_id ON processing_checkpoints
 CREATE INDEX IF NOT EXISTS idx_checkpoints_status ON processing_checkpoints (status);
 """
 
-# Email processing status table - separate from read/unread status
+# Email processing status table (separate from read/unread status)
 CREATE_EMAIL_PROCESSING_STATUS_TABLE = """
 CREATE TABLE IF NOT EXISTS email_processing_status (
     message_id TEXT PRIMARY KEY,
@@ -109,13 +103,7 @@ CREATE INDEX IF NOT EXISTS idx_email_status_last_attempted ON email_processing_s
 
 
 class PostgresStorageService:
-    """PostgreSQL storage for the canonical invoice output (Phase 2).
-
-    Connects using a small connection pool (not one connection per call,
-    not a large always-on pool either - just enough to be safe under
-    FastAPI's concurrent requests without over-engineering it for this
-    project's scale).
-    """
+    # PostgreSQL storage with small connection pool (safe for FastAPI concurrency)
 
     def __init__(self):
         if not settings.postgres_db or not settings.postgres_user:
@@ -130,12 +118,9 @@ class PostgresStorageService:
             f"dbname={settings.postgres_db} user={settings.postgres_user}"
         )
         if settings.postgres_sslmode:
-            # Only added when set (e.g. POSTGRES_SSLMODE=require for a
-            # managed/cloud Postgres like Neon) - a local/native PostgreSQL
-            # with nothing set here behaves exactly as before.
+            # SSL mode for cloud Postgres (e.g. Neon). Local/native: leave unset.
             conninfo += f" sslmode={settings.postgres_sslmode}"
-        # Password is passed via kwargs, never interpolated into the
-        # conninfo string that might end up in a log/traceback somewhere.
+        # Password passed via kwargs (never in conninfo string to avoid logs)
         logger.info(
             f"Connecting to PostgreSQL: host={settings.postgres_host} "
             f"port={settings.postgres_port} db={settings.postgres_db} "
@@ -157,9 +142,7 @@ class PostgresStorageService:
             raise
 
     def _initialize_schema(self):
-        """Create the tables/indexes if they don't already exist. Safe to
-        call every time the app starts - CREATE TABLE IF NOT EXISTS and
-        CREATE INDEX IF NOT EXISTS are no-ops once the schema exists."""
+        # Create tables/indexes if missing (safe to call every startup)
         try:
             with self.pool.connection() as conn:
                 with conn.cursor() as cur:
@@ -179,19 +162,8 @@ class PostgresStorageService:
 # Invoice storage
 
     def add_invoice(self, invoice_data: Dict[str, Any], max_retries: int = 3) -> bool:
-        """Insert one invoice row with retry logic. Money fields must already be Decimal (or
-        None) - never float, matching the Phase 1 business rule; psycopg
-        sends Decimal to NUMERIC natively, no conversion needed. A missing
-        value is Python None, which becomes a real SQL NULL - never the
-        text "Null" (that conversion only happens on the way back out, see
-        to_display_row()).
-
-        Args:
-            invoice_data: Invoice dictionary to insert
-            max_retries: Maximum number of retry attempts (default: 3)
-
-        Returns success boolean.
-        """
+        # Insert one invoice with retry logic. Money fields must be Decimal (never float).
+        # Missing values = Python None -> SQL NULL.
         values = [invoice_data.get(col) for col in INVOICE_COLUMNS]
 
         insert_sql = f"""
@@ -242,20 +214,8 @@ class PostgresStorageService:
         return False
 
     def add_invoices_bulk(self, invoices_data: List[Dict[str, Any]], max_retries: int = 3) -> tuple[int, float]:
-        """Bulk insert multiple invoice rows in a single transaction with retry logic.
-        Much faster than individual inserts for large batches.
-
-        Production-grade enhancement:
-        - Retries on transient database errors with exponential backoff
-        - Retains extracted data until successful commit
-        - Duplicate protection via existing indexes
-
-        Args:
-            invoices_data: List of invoice dictionaries to insert
-            max_retries: Maximum number of retry attempts (default: 3)
-
-        Returns (count_inserted, insert_time_in_seconds) tuple.
-        """
+        # Bulk insert with retry logic. Faster than individual inserts.
+        # Retries transient errors, retains data until commit, duplicate protection.
         if not invoices_data:
             return 0, 0.0
 
@@ -314,11 +274,7 @@ class PostgresStorageService:
         return 0, 0.0
 
     def check_duplicate(self, invoice_number: Optional[str], vendor_name: Optional[str] = None) -> bool:
-        """Duplicate-detection business rule: invoice_number is the
-        identity; vendor_name is an
-        extra check only when known on BOTH the new record and an existing
-        row with the same invoice_number.
-        """
+        # Duplicate detection: invoice_number is identity; vendor_name is extra check when known on both
         if not invoice_number:
             return False
 
@@ -354,17 +310,7 @@ class PostgresStorageService:
         return False
 
     def check_duplicates_batch(self, invoices_data: List[Dict[str, Any]]) -> set:
-        """Batch duplicate check - checks multiple invoice numbers in a single query.
-        
-        Returns a set of invoice numbers that are duplicates (based on invoice_number only).
-        This is much faster than calling check_duplicate() individually for each invoice.
-        
-        Args:
-            invoices_data: List of invoice dictionaries (must contain 'invoice_number' key)
-            
-        Returns:
-            Set of invoice numbers that already exist in the database
-        """
+        # Batch duplicate check - faster than individual calls. Returns set of duplicate invoice numbers.
         if not invoices_data:
             return set()
 
@@ -410,10 +356,7 @@ class PostgresStorageService:
             return False
 
     def mark_document_processed(self, content_hash: str) -> bool:
-        """Atomic, race-safe (unlike the JSON-file tracker used in Excel-only
-        mode) thanks to the PRIMARY KEY constraint on content_hash - two
-        concurrent requests processing the same document can both attempt
-        this and only one will "win", with no risk of a corrupted file."""
+        # Atomic, race-safe (PRIMARY KEY constraint ensures only one "wins" on concurrent requests)
         try:
             with self.pool.connection() as conn:
                 with conn.cursor() as cur:
@@ -428,10 +371,9 @@ class PostgresStorageService:
             logger.error(f"Failed to mark document processed in PostgreSQL: {str(e)}")
             return False
 
-    # Read-back helpers
-
+    # Read helpers
     def get_statistics(self) -> Dict[str, Any]:
-        """Summary stats for the stored invoices."""
+        # Summary stats for stored invoices
         try:
             with self.pool.connection() as conn:
                 with conn.cursor() as cur:
@@ -448,9 +390,7 @@ class PostgresStorageService:
             return {"total_invoices": 0, "total_invoice_amount": 0.0, "error": str(e)}
 
     def fetch_all_for_comparison(self):
-        """All stored rows, oldest first - used only by the Excel-vs-
-        PostgreSQL comparison step during migration testing, not by the
-        normal application flow."""
+        # All stored rows, oldest first (only for Excel-vs-PostgreSQL migration testing)
         try:
             with self.pool.connection() as conn:
                 with conn.cursor() as cur:
@@ -464,8 +404,7 @@ class PostgresStorageService:
             return []
 
     def list_invoices(self, limit: int = 25, offset: int = 0, search: Optional[str] = None) -> Dict[str, Any]:
-        """Paginated list for the UI, newest first. `search` (optional)
-        matches invoice_number or vendor_name, case-insensitive, partial."""
+        # Paginated list for UI, newest first. Search matches invoice_number or vendor_name (case-insensitive)
         where_sql = ""
         params: list = []
         if search:

@@ -1,11 +1,6 @@
-"""Simple session auth for the admin panel (Part 6).
+"""Simple session auth for admin panel (Part 6).
 
-One admin user, credentials from .env - deliberately simple, matching
-this project's scale (a single admin, not a multi-user system). A
-session is a signed JWT stored in an httpOnly cookie, so the browser
-sends it automatically on every request and JavaScript can never read
-or steal it (protects against XSS token theft, unlike storing a token
-in localStorage).
+Single admin user from .env. JWT stored in httpOnly cookie for XSS protection.
 """
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -23,8 +18,7 @@ ALGORITHM = "HS256"
 
 
 def authenticate(username: str, password: str) -> bool:
-    """Constant-time comparison - avoids leaking how many characters of
-    the guess were correct via response-timing differences."""
+    """Constant-time comparison to avoid timing attacks."""
     if not settings.admin_username or not settings.admin_password:
         raise ValueError(
             "Admin login is not configured - set ADMIN_USERNAME and "
@@ -38,9 +32,8 @@ def authenticate(username: str, password: str) -> bool:
 def create_session_token(username: str) -> str:
     if not settings.session_secret_key:
         raise ValueError(
-            "SESSION_SECRET_KEY is not set in .env - required to sign "
-            'login sessions. Generate one with: python -c "import secrets; '
-            'print(secrets.token_hex(32))"'
+            "SESSION_SECRET_KEY not set in .env. Generate with: "
+            'python -c "import secrets; print(secrets.token_hex(32))"'
         )
     payload = {
         "sub": username,
@@ -50,8 +43,7 @@ def create_session_token(username: str) -> str:
 
 
 def verify_session_token(token: str) -> str:
-    """Returns the username if the token is valid; raises HTTPException
-    (401) otherwise - expired, tampered, or malformed all land here."""
+    """Return username if valid, else raise 401 (expired/tampered/malformed)."""
     try:
         payload = jwt.decode(token, settings.session_secret_key, algorithms=[ALGORITHM])
         return payload["sub"]
@@ -63,10 +55,7 @@ def verify_session_token(token: str) -> str:
 
 
 def require_auth(session_token: Optional[str] = Cookie(default=None, alias=COOKIE_NAME)) -> str:
-    """FastAPI dependency - add `user: str = Depends(require_auth)` to any
-    endpoint that should only work for a logged-in admin. Returns the
-    username on success; raises 401 otherwise, which FastAPI turns into a
-    proper error response before the endpoint body ever runs."""
+    """FastAPI dependency: returns username if logged in, else raises 401."""
     if not session_token:
         raise HTTPException(status_code=401, detail="Not logged in")
     return verify_session_token(session_token)
