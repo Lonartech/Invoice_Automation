@@ -109,8 +109,10 @@ class InvoiceProcessor:
                     email_extraction_time += body_result.get("extraction_time", 0)
             elif body_result.get("duplicate"):
                 email_result["documents_skipped_duplicate"] += 1
-            else:
-                # Body processing failed - email not fully successful
+            elif body_result.get("fatal"):
+                # Body processing genuinely failed (exception) - email not
+                # fully successful. "No invoice data found" is NOT fatal:
+                # many emails carry invoices only in attachments.
                 email_fully_successful = False
                 email_errors.append({
                     "type": "email_body",
@@ -136,8 +138,10 @@ class InvoiceProcessor:
                             email_extraction_time += attachment_result.get("extraction_time", 0)
                     elif attachment_result.get("duplicate"):
                         email_result["documents_skipped_duplicate"] += 1
-                    else:
-                        # Attachment processing failed - email not fully successful
+                    elif attachment_result.get("fatal"):
+                        # Attachment processing genuinely failed - email not
+                        # fully successful. "No invoice data found" / skipped
+                        # file types are NOT fatal.
                         email_fully_successful = False
                         email_errors.append({
                             "type": "attachment",
@@ -154,12 +158,23 @@ class InvoiceProcessor:
             else:
                 logger.info(f"No attachments found for email: {subject}")
 
-            # PRODUCTION FIX: Only mark as read if ALL processing succeeded
-            # This prevents failed emails from being permanently skipped
-            if settings.mark_emails_as_read and email_fully_successful:
+            # Only mark as read if processing fully succeeded AND the email
+            # actually contained invoice content. Non-invoice emails
+            # (resumes, meeting invites, etc.) stay unread for manual review.
+            had_invoice_content = (
+                email_result["invoices_extracted"] > 0
+                or email_result["documents_skipped_duplicate"] > 0
+            )
+            if settings.mark_emails_as_read and email_fully_successful and had_invoice_content:
                 logger.info(f"Email processing fully successful - marking as read: {subject}")
                 self.graph_service.mark_as_read(message_id)
                 # Clear processing status after successful completion
+                self.postgres_service.clear_email_status(message_id)
+            elif settings.mark_emails_as_read and email_fully_successful:
+                logger.info(
+                    f"Email processed but contains no invoice data - "
+                    f"leaving unread: {subject}"
+                )
                 self.postgres_service.clear_email_status(message_id)
             elif settings.mark_emails_as_read and not email_fully_successful:
                 logger.warning(
@@ -458,6 +473,7 @@ class InvoiceProcessor:
             "invoices_stored": 0,
             "duplicate": False,
             "error": None,
+            "fatal": False,
             "gemini_tokens": 0,
             "extraction_time": 0.0
         }
@@ -560,6 +576,7 @@ class InvoiceProcessor:
             error_msg = f"Failed to process email body {subject}: {str(e)}"
             logger.error(error_msg)
             result["error"] = error_msg
+            result["fatal"] = True
             return result
 
     def _finalize_and_store_invoice(self, extracted_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -594,6 +611,7 @@ class InvoiceProcessor:
             "invoices_stored": 0,
             "duplicate": False,
             "error": None,
+            "fatal": False,
             "gemini_tokens": 0,
             "extraction_time": 0.0
         }
@@ -829,6 +847,7 @@ class InvoiceProcessor:
             error_msg = f"Failed to process attachment {filename}: {str(e)}"
             logger.error(error_msg)
             result["error"] = error_msg
+            result["fatal"] = True
             return result
 
     def process_single_attachment(self, message_id: str, attachment_id: str, filename: str) -> Dict[str, Any]:
